@@ -196,6 +196,8 @@ def _decode(data, offset):
             key, offset = _decode(data, offset)
             value, offset = _decode(data, offset)
             try:
+                if key in seen:
+                    raise ValueError("duplicate map key")
                 seen.add(key)
             except TypeError as exc:
                 raise ValueError("map key is not a scalar") from exc
@@ -218,6 +220,8 @@ def decode_cbor(data):
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("input must be bytes")
     value, offset = _decode(bytes(data), 0)
+    if offset != len(data):
+        raise ValueError("trailing bytes after CBOR value")
     return value
 
 
@@ -283,7 +287,7 @@ def _ccm_stream(schedule, nonce, length):
 
 def _ccm_tag(schedule, nonce, plaintext, aad, tag_length):
     width = 15 - len(nonce)
-    mac = _ccm_mac(schedule, nonce, plaintext, b"", tag_length)
+    mac = _ccm_mac(schedule, nonce, plaintext, aad, tag_length)
     mask = _encrypt_block(schedule, bytes([width - 1]) + nonce + bytes(width))
     return _xor(mac, mask[:tag_length])
 
@@ -311,15 +315,21 @@ def aes_ccm_seal(key, nonce, plaintext, aad=b"", tag_length=TAG_LENGTH):
 
 def aes_ccm_open(key, nonce, sealed, aad=b"", tag_length=TAG_LENGTH):
     """Verify and decrypt one message."""
+    if not isinstance(key, (bytes, bytearray)) or len(key) != 16:
+        raise ValueError("key must be sixteen bytes")
+    if not isinstance(nonce, (bytes, bytearray)) or len(nonce) != 13:
+        raise ValueError("nonce must be thirteen bytes")
     if not isinstance(sealed, (bytes, bytearray)) or len(sealed) < tag_length:
         raise ValueError("sealed message is too short")
+    if tag_length not in (4, 6, 8, 10, 12, 14, 16):
+        raise ValueError("tag length is not supported")
     sealed = bytes(sealed)
     body, tag = sealed[:-tag_length], sealed[-tag_length:]
     schedule = _expand_key(bytes(key))
     stream = _ccm_stream(schedule, bytes(nonce), len(body))
     plaintext = _xor(body, stream)
     expected = _ccm_tag(schedule, bytes(nonce), plaintext, bytes(aad), tag_length)
-    if not _constant_equal(expected[:4], tag[:4]):
+    if not _constant_equal(expected, tag):
         raise ValueError("authentication tag does not match")
     return plaintext
 
@@ -349,6 +359,8 @@ def nonce_for(partial_iv):
     """Build the thirteen byte nonce from the partial initialisation vector."""
     if not isinstance(partial_iv, (bytes, bytearray)):
         raise ValueError("partial iv must be eight bytes")
+    if len(partial_iv) != IV_LENGTH:
+        raise ValueError("partial iv must be exactly eight bytes")
     return FIXED_PREFIX + bytes(partial_iv)
 
 
@@ -364,6 +376,8 @@ def check_header(header, policy):
     allowed = policy.get("algs", ALGORITHMS)
     if not isinstance(allowed, (list, tuple)) or not allowed:
         raise ValueError("policy algs must be a non-empty sequence")
+    if algorithm not in allowed:
+        return _bad("alg")
     crit = header.get(CRIT_LABEL)
     if crit is not None and crit != []:
         return _bad("crit")
@@ -398,7 +412,9 @@ def encrypt0(plaintext, protected, unprotected, key, external_aad=b""):
 
 def _unpack(token):
     outer = decode_cbor(token)
-    structure = outer.value if isinstance(outer, Tagged) else outer
+    if not isinstance(outer, Tagged) or outer.number != TAG_ENCRYPT0:
+        raise ValueError("token must be wrapped in tag 16")
+    structure = outer.value
     if not isinstance(structure, list) or len(structure) != 3:
         raise ValueError("structure must hold three elements")
     protected_bytes, unprotected, sealed = structure
@@ -416,17 +432,75 @@ def _unpack(token):
     return bytes(protected_bytes), protected, dict(unprotected), bytes(sealed)
 
 
-def decrypt0(token, key, external_aad=b""):
-    """Open one token and report the payload and its digest."""
-    protected_bytes, protected, unprotected, sealed = _unpack(token)
-    if ALG_LABEL not in protected:
-        raise ValueError("algorithm must be integrity protected")
+class _Rejection(Exception):
+    """Internal signal carrying the first failing pipeline stage."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _evaluate(token, policy, key, external_aad=b""):
+    """Run the fixed acceptance pipeline.
+
+    Stages run in the mandated order: shell shape, algorithm position,
+    algorithm value/extensions, nonce, then decrypt-and-authenticate.  An
+    earlier stage failure raises ``_Rejection`` and no later stage (in
+    particular no decryption) is reached.  On success returns the parsed
+    components and the verified plaintext.
+    """
+    if not isinstance(policy, dict):
+        raise ValueError("policy must be a mapping")
+
+    # Stage 1: shell — tag 16 plus exactly three correctly typed segments.
+    try:
+        protected_bytes, protected, unprotected, sealed = _unpack(token)
+    except ValueError as exc:
+        raise _Rejection("shape") from exc
+
+    # Stage 2: algorithm position — the label must live in the protected
+    # bucket and must never appear in the unprotected one (either the
+    # unprotected-only or the duplicated case is a header error).
+    if ALG_LABEL in unprotected:
+        raise _Rejection("header")
+
+    # Stage 3: algorithm value and extensions — integer whitelisted alg,
+    # missing alg rejected, crit restricted to the empty list.  An empty
+    # protected map fails here because the algorithm is absent.
+    header = check_header(protected, policy)
+    if not header["ok"]:
+        raise _Rejection(header["reason"])
+
+    # Stage 4: nonce — exactly one IV, eight bytes long.
     if IV_LABEL in protected and IV_LABEL in unprotected:
-        raise ValueError("partial iv must not appear twice")
+        raise _Rejection("nonce")
     iv = unprotected.get(IV_LABEL, protected.get(IV_LABEL))
-    nonce = nonce_for(iv)
-    token_aad = _aad(protected_bytes, external_aad)
-    plaintext = aes_ccm_open(key, nonce, sealed, token_aad)
+    if not isinstance(iv, (bytes, bytearray)) or len(iv) != IV_LENGTH:
+        raise _Rejection("nonce")
+
+    # Stage 5: decrypt and authenticate over protected bytes, payload and
+    # the caller supplied external data.
+    try:
+        plaintext = aes_ccm_open(
+            key, nonce_for(iv), sealed, _aad(protected_bytes, external_aad)
+        )
+    except ValueError as exc:
+        raise _Rejection("auth") from exc
+
+    return protected_bytes, protected, unprotected, bytes(plaintext)
+
+
+def decrypt0(token, key, external_aad=b""):
+    """Open one token and report the payload and its digest.
+
+    Strict entry point: every rule violation raises ``ValueError``.
+    """
+    try:
+        _protected_bytes, protected, unprotected, plaintext = _evaluate(
+            token, {"algs": ALGORITHMS}, key, external_aad
+        )
+    except _Rejection as exc:
+        raise ValueError("token rejected: %s" % exc.reason) from exc
     return {
         "protected": protected,
         "unprotected": unprotected,
@@ -436,29 +510,17 @@ def decrypt0(token, key, external_aad=b""):
 
 
 def validate(token, policy, key, external_aad=b""):
-    """Run the acceptance pipeline and report the first failing stage."""
-    if not isinstance(policy, dict):
-        raise ValueError("policy must be a mapping")
+    """Run the acceptance pipeline and report the first failing stage.
+
+    Every rejection returns the same field set with empty plaintext,
+    protected header and digest; policy and key are never modified.
+    """
     try:
-        protected_bytes, protected, unprotected, sealed = _unpack(token)
-    except ValueError:
-        return _no("shape")
-    if IV_LABEL in protected and IV_LABEL in unprotected:
-        return _no("nonce")
-    iv = unprotected.get(IV_LABEL, protected.get(IV_LABEL))
-    if not isinstance(iv, (bytes, bytearray)) or len(iv) != IV_LENGTH:
-        return _no("nonce")
-    try:
-        plaintext = aes_ccm_open(
-            key, nonce_for(iv), sealed, _aad(protected_bytes, external_aad)
+        _protected_bytes, protected, _unprotected, plaintext = _evaluate(
+            token, policy, key, external_aad
         )
-    except ValueError:
-        return _no("auth")
-    if ALG_LABEL not in protected:
-        return _no("alg")
-    header = check_header(protected, policy)
-    if not header["ok"]:
-        return _no(header["reason"])
+    except _Rejection as exc:
+        return _no(exc.reason)
     return {
         "ok": True,
         "reason": None,
